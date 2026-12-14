@@ -21,7 +21,7 @@ if (!TOKEN) {
   process.exit(1);
 }
 
-const ADMIN_USERNAMES = (process.env.ADMIN_USERNAMES || 'semyalol,temiklord')
+const ADMIN_USERNAMES = (process.env.ADMIN_USERNAMES || 'semyalol')
   .split(',')
   .map((s) => s.trim().replace(/^@/, '').toLowerCase())
   .filter(Boolean);
@@ -29,6 +29,11 @@ const ADMIN_USERNAMES = (process.env.ADMIN_USERNAMES || 'semyalol,temiklord')
 const OWNER_TAG = (process.env.OWNER_TAG || '@semyalol').trim();
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const STATE_PATH = path.join(DATA_DIR, 'state.json');
+
+// The game server owns the promo codes (promos.json). The bot edits them
+// through action=promo_admin with a secret key.
+const GAME_API_URL = (process.env.GAME_API_URL || 'https://orangepcsimu.byethost4.com/workshop/api.php').trim();
+const PROMO_ADMIN_KEY = (process.env.PROMO_ADMIN_KEY || '').trim();
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -46,6 +51,8 @@ function emptyState() {
     reportMsgs: {},
     giveaways: [],
     counter: 0,
+    adminNames: {},
+    adminsClean: false,
   };
 }
 
@@ -55,6 +62,15 @@ try {
   state = Object.assign(emptyState(), raw);
 } catch (e) {
   if (e.code !== 'ENOENT') console.error('state read failed:', e.message);
+}
+
+// An admin id is kept only while its username is still in ADMIN_USERNAMES.
+// The first run also drops ids stored before names were saved, so a removed
+// admin loses access at once.
+if (!state.adminsClean) {
+  state.admins = state.admins.filter((id) => ADMIN_USERNAMES.includes(state.adminNames[String(id)] || ''));
+  state.adminsClean = true;
+  console.log('admins after cleanup:', state.admins.join(',') || '-');
 }
 
 let saveTimer = null;
@@ -183,6 +199,7 @@ function rememberAdmin(from) {
   if (!ADMIN_USERNAMES.includes(uname)) return false;
   if (state.admins.includes(from.id)) return false;
   state.admins.push(from.id);
+  state.adminNames[String(from.id)] = uname;
   save();
   console.log('admin registered:', from.id, '@' + from.username);
   return true;
@@ -224,6 +241,9 @@ const HELP_ADMIN = [
   '/panel — статистика и активные розыгрыши',
   '/bugs — последние багрепорты',
   '/promo — создать розыгрыш промокодов',
+  '/codes — промокоды игры: список и удаление',
+  '/newcode — создать промокод игры (деньги, BTC, срок)',
+  '/codedel КОД — удалить промокод игры',
   '/announce — опубликовать объявление в канал',
   '/setchannel @channel — канал для объявлений и розыгрышей',
   '/unsetchannel — сбросить канал',
@@ -538,6 +558,169 @@ async function finishGiveaway(g) {
   }
 }
 
+/* -------------------------------------------------- game promo codes */
+
+// The game validates codes on its own server. The bot only edits the list.
+
+function postForm(url, fields, timeout = 20000) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const body = new URLSearchParams(fields).toString();
+    const lib = u.protocol === 'http:' ? require('http') : https;
+    const req = lib.request(
+      {
+        hostname: u.hostname,
+        port: u.port || undefined,
+        path: u.pathname + u.search,
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          'content-length': Buffer.byteLength(body),
+        },
+        timeout,
+      },
+      (res) => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => (data += c));
+        res.on('end', () => {
+          try {
+            resolve(JSON.parse(data));
+          } catch (e) {
+            reject(new Error('сервер игры вернул не JSON'));
+          }
+        });
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error('сервер игры не ответил')));
+    req.on('error', (e) => reject(new Error('сервер игры: ' + e.message)));
+    req.end(body);
+  });
+}
+
+async function gamePromo(params) {
+  if (!PROMO_ADMIN_KEY) {
+    throw new Error('не задан PROMO_ADMIN_KEY на хостинге бота');
+  }
+  const sep = GAME_API_URL.includes('?') ? '&' : '?';
+  const res = await postForm(GAME_API_URL + sep + 'action=promo_admin&i=1', Object.assign({ key: PROMO_ADMIN_KEY }, params));
+  if (!res || !res.ok) throw new Error((res && res.error) || 'ошибка сервера игры');
+  return res;
+}
+
+function codeReward(p) {
+  const parts = [];
+  if (p.cash) parts.push(`+${p.cash}$`);
+  if (p.btc) parts.push(`+${p.btc} BTC`);
+  return parts.join('  ') || 'без награды';
+}
+
+function codeUntil(p) {
+  const ts = Number(p.until_ts || 0);
+  if (ts > 0) return ts * 1000 <= Date.now() ? `истёк ${fmt(ts * 1000)}` : `до ${fmt(ts * 1000)}`;
+  return p.until ? `до ${p.until}` : 'без срока';
+}
+
+async function codesList(chatId) {
+  let list;
+  try {
+    list = (await gamePromo({ do: 'list' })).codes || [];
+  } catch (e) {
+    return sendMessage(chatId, `⚠️ Не смог получить промокоды: ${e.message}`);
+  }
+  if (!list.length) return sendMessage(chatId, '🎟 Промокодов игры пока нет.\nСоздать: /newcode');
+  const lines = list.map((p) => `• ${p.code} — ${codeReward(p)} — ${codeUntil(p)}`);
+  const rows = list.slice(-10).map((p) => [{ text: `🗑 ${p.code}`, callback_data: `pdel:${p.code}` }]);
+  return sendMessage(chatId, `🎟 Промокоды игры (${list.length}):\n\n` + lines.join('\n'), {
+    reply_markup: { inline_keyboard: rows },
+  });
+}
+
+/**
+ * Срок действия: «31.12.2026 23:59», «31.12.2026» (до конца дня),
+ * «30» (через 30 дней) или «нет» (без срока). Время — МСК.
+ */
+function parseUntil(raw) {
+  const s = (raw || '').trim().toLowerCase();
+  if (!s || s === 'нет' || s === 'no' || s === '-' || s === 'без срока') return { ts: 0 };
+  const m = s.match(/^(\d{2})\.(\d{2})\.(\d{4})(?:[ ,]+(\d{1,2}):(\d{2}))?$/);
+  if (m) {
+    const ts = Date.UTC(+m[3], +m[2] - 1, +m[1], (+m[4] || 23) - 3, +(m[5] || 59));
+    if (ts <= Date.now()) return { error: 'Эта дата уже прошла.' };
+    return { ts: Math.floor(ts / 1000) };
+  }
+  const days = s.match(/^(\d{1,5})\s*(?:д|дн|дней|day|days)?$/);
+  if (days) {
+    const n = +days[1];
+    if (!n || n > 3650) return { error: 'Нужно число дней от 1 до 3650.' };
+    return { ts: Math.floor((Date.now() + n * 86400000) / 1000) };
+  }
+  return { error: 'Не понял дату. Пример: 31.12.2026 23:59, или 30, или нет.' };
+}
+
+function startCodeSession(msg) {
+  sessions.set(msg.from.id, { step: 'code_name', at: Date.now() });
+  return sendMessage(
+    msg.chat.id,
+    '🎟 Новый промокод игры.\n\nШаг 1 из 4: код.\nЛатиница, цифры, - или _, от 3 до 32 символов.\n\n/cancel — отмена',
+    noMarkup
+  );
+}
+
+async function createCodeFromSession(msg, session) {
+  const text = (msg.text || '').trim();
+
+  if (session.step === 'code_name') {
+    const code = text.replace(/\s+/g, '');
+    if (!/^[A-Za-z0-9_-]{3,32}$/.test(code)) {
+      return sendMessage(msg.chat.id, 'Код: 3–32 символа, латиница, цифры, - или _. Отправьте ещё раз.');
+    }
+    session.code = code;
+    session.step = 'code_cash';
+    sessions.set(msg.from.id, session);
+    return sendMessage(msg.chat.id, 'Шаг 2 из 4: сколько денег даёт код?\nОтправьте число, например 5000. 0 — без денег.');
+  }
+
+  if (session.step === 'code_cash') {
+    const n = parseInt(text.replace(/[^\d]/g, ''), 10);
+    if (isNaN(n) || n < 0 || n > 100000000) return sendMessage(msg.chat.id, 'Нужно число от 0 до 100000000.');
+    session.cash = n;
+    session.step = 'code_btc';
+    sessions.set(msg.from.id, session);
+    return sendMessage(msg.chat.id, 'Шаг 3 из 4: сколько BTC даёт код?\nНапример 0.5. 0 — без BTC.');
+  }
+
+  if (session.step === 'code_btc') {
+    const n = parseFloat(text.replace(',', '.').replace(/[^\d.]/g, ''));
+    if (isNaN(n) || n < 0 || n > 100000) return sendMessage(msg.chat.id, 'Нужно число от 0 до 100000.');
+    session.btc = n;
+    session.step = 'code_until';
+    sessions.set(msg.from.id, session);
+    return sendMessage(
+      msg.chat.id,
+      'Шаг 4 из 4: до какого числа действует код?\n' +
+        'Пример: 31.12.2026 23:59, или 31.12.2026, или 30 (дней), или нет (без срока).\nВремя — МСК.'
+    );
+  }
+
+  if (session.step === 'code_until') {
+    const parsed = parseUntil(text);
+    if (parsed.error) return sendMessage(msg.chat.id, parsed.error + '\nПример: 31.12.2026 23:59, или 30, или нет.');
+    sessions.delete(msg.from.id);
+    try {
+      await gamePromo({ do: 'create', code: session.code, cash: String(session.cash), btc: String(session.btc), until_ts: String(parsed.ts) });
+    } catch (e) {
+      return sendMessage(msg.chat.id, `⚠️ Не смог создать код ${session.code}: ${e.message}`);
+    }
+    const until = parsed.ts ? fmt(parsed.ts * 1000) : 'без срока';
+    return sendMessage(
+      msg.chat.id,
+      `✅ Промокод ${session.code} создан.\nНаграда: ${session.cash}$  ${session.btc} BTC\nСрок: ${until}`,
+      { reply_markup: adminKeyboard() }
+    );
+  }
+}
+
 /* ---------------------------------------------------------- announcements */
 
 function startAnnounceSession(msg) {
@@ -634,6 +817,23 @@ async function onCommand(msg, command, arg) {
     case 'promo':
       if (!admin) return sendMessage(msg.chat.id, 'Эта команда только для админов.');
       return startGiveawaySession(msg);
+    case 'codes':
+      if (!admin) return sendMessage(msg.chat.id, 'Эта команда только для админов.');
+      return codesList(msg.chat.id);
+    case 'newcode':
+      if (!admin) return sendMessage(msg.chat.id, 'Эта команда только для админов.');
+      return startCodeSession(msg);
+    case 'codedel': {
+      if (!admin) return sendMessage(msg.chat.id, 'Эта команда только для админов.');
+      const code = (arg || '').trim();
+      if (!code) return sendMessage(msg.chat.id, 'Использование: /codedel КОД.\nСписок: /codes');
+      try {
+        await gamePromo({ do: 'delete', code });
+      } catch (e) {
+        return sendMessage(msg.chat.id, `⚠️ Не смог удалить ${code}: ${e.message}`);
+      }
+      return sendMessage(msg.chat.id, `✅ Промокод ${code} удалён.`);
+    }
     case 'announce':
     case 'post':
       if (!admin) return sendMessage(msg.chat.id, 'Эта команда только для админов.');
@@ -755,6 +955,7 @@ async function onMessage(msg) {
     }
     if (session.step === 'ann') return previewAnnouncement(msg, session);
     if (session.step.startsWith('promo_')) return createGiveawayFromSession(msg, session);
+    if (session.step.startsWith('code_')) return createCodeFromSession(msg, session);
   }
 
   if (raw.startsWith('/')) {
@@ -803,6 +1004,17 @@ async function onCallback(q) {
         }
       }
       return;
+    }
+
+    if (action === 'pdel') {
+      if (!admin) return call('answerCallbackQuery', { callback_query_id: q.id, text: 'Нет доступа' });
+      try {
+        await gamePromo({ do: 'delete', code: value });
+      } catch (e) {
+        return call('answerCallbackQuery', { callback_query_id: q.id, text: 'Ошибка: ' + e.message, show_alert: true });
+      }
+      await call('answerCallbackQuery', { callback_query_id: q.id, text: `Промокод ${value} удалён` });
+      return codesList(q.message.chat.id);
     }
 
     if (action === 'my') {
