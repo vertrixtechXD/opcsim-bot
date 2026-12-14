@@ -853,8 +853,9 @@ async function pollLoop() {
   let offset = 0;
   for (;;) {
     try {
-      // Short long-poll: some hosts cut connections that stay idle for long.
-      const updates = await api('getUpdates', { offset, timeout: 10, allowed_updates: ['message', 'callback_query'] }, 25);
+      // Short poll on purpose: the host's egress proxy holds long-lived
+      // connections open, so a 30s long poll never returns a response.
+      const updates = await api('getUpdates', { offset, timeout: 0, limit: 100, allowed_updates: ['message', 'callback_query'] }, 15);
       for (const u of updates) {
         offset = u.update_id + 1;
         try {
@@ -863,6 +864,7 @@ async function pollLoop() {
           console.error('update failed:', e.message);
         }
       }
+      if (!updates.length) await sleep(800);
     } catch (e) {
       console.error('poll failed:', e.message);
       await sleep(e.retryAfter ? e.retryAfter * 1000 : 1500);
