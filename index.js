@@ -853,7 +853,8 @@ async function pollLoop() {
   let offset = 0;
   for (;;) {
     try {
-      const updates = await api('getUpdates', { offset, timeout: 30, allowed_updates: ['message', 'callback_query'] }, 45);
+      // Short long-poll: some hosts cut connections that stay idle for long.
+      const updates = await api('getUpdates', { offset, timeout: 10, allowed_updates: ['message', 'callback_query'] }, 25);
       for (const u of updates) {
         offset = u.update_id + 1;
         try {
@@ -864,7 +865,7 @@ async function pollLoop() {
       }
     } catch (e) {
       console.error('poll failed:', e.message);
-      await sleep(e.retryAfter ? e.retryAfter * 1000 : 3000);
+      await sleep(e.retryAfter ? e.retryAfter * 1000 : 1500);
     }
   }
 }
@@ -889,6 +890,11 @@ process.on('unhandledRejection', (e) => console.error('unhandled:', e && e.messa
 (async () => {
   const me = await call('getMe');
   console.log('bot started:', me.username, '| admins:', ADMIN_USERNAMES.join(',') || '-');
+  try {
+    await call('deleteWebhook', { drop_pending_updates: false });
+  } catch (e) {
+    console.error('deleteWebhook failed:', e.message);
+  }
   if (state.channel) console.log('announcement channel:', state.channel);
   giveawayLoop();
   await pollLoop();
