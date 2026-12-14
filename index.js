@@ -75,12 +75,19 @@ const sessions = new Map();
 
 /* -------------------------------------------------------------- telegram */
 
+// One kept-alive socket: hosts that front egress with a proxy dislike many
+// short connections, and IPv4 avoids broken IPv6 routes.
+const agent = new https.Agent({ keepAlive: true, maxSockets: 4, family: 4 });
+
 function api(method, payload = {}, timeout = 35) {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify(payload);
+    const started = Date.now();
     const req = https.request(
       {
         hostname: 'api.telegram.org',
+        family: 4,
+        agent,
         path: `/bot${TOKEN}/${method}`,
         method: 'POST',
         headers: {
@@ -110,8 +117,8 @@ function api(method, payload = {}, timeout = 35) {
         });
       }
     );
-    req.on('timeout', () => req.destroy(new Error('request timeout')));
-    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error(`request timeout after ${Date.now() - started}ms (${method})`)));
+    req.on('error', (e) => reject(new Error(`${e.message} (${method}, ${e.code || 'no code'})`)));
     req.end(body);
   });
 }
