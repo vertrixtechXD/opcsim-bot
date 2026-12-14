@@ -79,7 +79,7 @@ const sessions = new Map();
 // short connections, and IPv4 avoids broken IPv6 routes.
 const agent = new https.Agent({ keepAlive: true, maxSockets: 4, family: 4 });
 
-function api(method, payload = {}, timeout = 35) {
+function api(method, payload = {}, timeout = 35000) {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify(payload);
     const started = Date.now();
@@ -862,7 +862,7 @@ async function pollLoop() {
     try {
       // Short poll on purpose: the host's egress proxy holds long-lived
       // connections open, so a 30s long poll never returns a response.
-      const updates = await api('getUpdates', { offset, timeout: 0, limit: 100, allowed_updates: ['message', 'callback_query'] }, 15);
+      const updates = await api('getUpdates', { offset, timeout: 0, limit: 100, allowed_updates: ['message', 'callback_query'] }, 15000);
       for (const u of updates) {
         offset = u.update_id + 1;
         try {
